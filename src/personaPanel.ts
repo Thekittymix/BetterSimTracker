@@ -160,6 +160,21 @@ function slugify(value: string): string {
     .slice(0, 40) || "persona";
 }
 
+// Mirror of slugifyDefaultsKey in index.ts. Used ONLY for the persona-defaults
+// storage key fallback (persona_name:<slug>) so it is byte-for-byte identical to
+// the read side. Note this differs from slugify() above (underscores instead of
+// hyphens, "user" fallback instead of "persona"); slugify() must stay as-is
+// because it also names ST sprite folders, which have their own conventions.
+function slugifyPersonaDefaultsKey(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-zA-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .toLowerCase()
+    .slice(0, 40) || "user";
+}
+
 function hashString(value: string): number {
   let hash = 0;
   for (let i = 0; i < value.length; i += 1) {
@@ -338,9 +353,44 @@ function getPersonaRoot(): HTMLElement | null {
   return (document.querySelector(DRAWER_RIGHT_COLUMN_SELECTOR) as HTMLElement | null) ?? content;
 }
 
+// Resolve the active persona's avatar id the SAME way the read path does
+// (resolveCurrentPersonaAvatarId in index.ts): context.user_avatar first, then
+// the global user_avatar, and only then the DOM. context.user_avatar is always
+// set for the active persona and is device-independent, whereas the persona list
+// in #user_avatar_block is paginated (page size / current page live in
+// device-local accountStorage), so the selected .avatar-container — and its
+// data-avatar-id — is frequently absent on other devices/pages (commonly on
+// mobile). Reading the DOM alone made the save key silently fall back to
+// persona_name:<slug> while the read key stayed persona:<user_avatar>, so
+// framing / mood-image overrides saved to an orphaned key and never applied or
+// synced across devices.
+function resolvePersonaAvatarId(context: STContext | null): string {
+  const contextRecord = context as unknown as Record<string, unknown> | null;
+  const fromContext = contextRecord && typeof contextRecord.user_avatar === "string"
+    ? String(contextRecord.user_avatar).trim()
+    : "";
+  if (fromContext) return fromContext;
+
+  const anyGlobal = globalThis as Record<string, unknown>;
+  const fromGlobal = typeof anyGlobal.user_avatar === "string"
+    ? String(anyGlobal.user_avatar).trim()
+    : "";
+  if (fromGlobal) return fromGlobal;
+
+  const selectedContainer = document.querySelector(`${PERSONA_LIST_SELECTOR} .avatar-container.selected`) as HTMLElement | null;
+  const selectedContainerAvatar = String(selectedContainer?.getAttribute("data-avatar-id") ?? "").trim();
+  if (selectedContainerAvatar) return selectedContainerAvatar;
+
+  const selectedAvatar = document.querySelector(`${PERSONA_LIST_SELECTOR} .avatar.selected`) as HTMLElement | null;
+  const selectedAvatarId = String(selectedAvatar?.getAttribute("data-avatar-id") ?? "").trim();
+  if (selectedAvatarId) return selectedAvatarId;
+
+  return "";
+}
+
 function getSelectedPersona(context: STContext): SelectedPersona | null {
   const selected = document.querySelector(`${PERSONA_LIST_SELECTOR} .avatar-container.selected`) as HTMLElement | null;
-  const avatarId = String(selected?.getAttribute("data-avatar-id") ?? "").trim();
+  const avatarId = resolvePersonaAvatarId(context);
   const headerName = String((document.querySelector(PERSONA_NAME_SELECTOR) as HTMLElement | null)?.textContent ?? "").trim();
   const selectedName = String((selected?.querySelector(".ch_name") as HTMLElement | null)?.textContent ?? "").trim();
   const personaName = headerName || selectedName || String(context.name1 ?? "").trim();
@@ -349,14 +399,21 @@ function getSelectedPersona(context: STContext): SelectedPersona | null {
 }
 
 function getPersonaIdentity(persona: SelectedPersona): CharacterDefaultsIdentity {
-  const fallbackPersonaKey = persona.avatarId
-    ? `persona:${persona.avatarId}`
-    : `persona_name:${slugify(persona.personaName || "user")}`;
+  // Mirror resolveUserDefaultsIdentity in index.ts so the persona-defaults key
+  // is identical on the save and read paths in every case.
+  // - With an avatar id: both name and avatar are the "persona:<id>" scoped key.
+  //   The avatar key wins in resolveCharacterDefaultsEntry (read) and is the
+  //   write target in updateCharacterDefaultsEntry (save); keeping the name copy
+  //   in sync matches the read side and cleans up any stale name-key entry.
+  // - Without an avatar id anywhere: fall back to a name-key "persona_name:<slug>"
+  //   with a null avatar, exactly like the read side, using the matching slug.
+  if (persona.avatarId) {
+    const scoped = `persona:${persona.avatarId}`;
+    return { name: scoped, avatar: scoped };
+  }
   return {
-    // Keep persona-scoped defaults isolated from character defaults.
-    // Always prefer avatar-key namespace (including fallback when avatar id is unavailable).
-    name: null,
-    avatar: fallbackPersonaKey,
+    name: `persona_name:${slugifyPersonaDefaultsKey(persona.personaName || "user")}`,
+    avatar: null,
   };
 }
 
