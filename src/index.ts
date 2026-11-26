@@ -109,7 +109,7 @@ import {
   moodOptions,
 } from "./prompts";
 import { upsertSettingsPanel } from "./settingsPanel";
-import { discoverConnectionProfiles, getActiveConnectionProfileId, getContext, getSettingsProvenance, loadSettings, logDebug, resolveConnectionProfileId, saveSettings } from "./settings";
+import { discoverConnectionProfiles, getActiveConnectionProfileId, getContext, getSettingsProvenance, loadSettings, logDebug, mirrorSettingsWithoutServerSave, resolveConnectionProfileId, sanitizeCharacterDefaultsEntry, saveSettings } from "./settings";
 import {
   clearTrackerDataForMessage,
   clearTrackerDataForCurrentChat,
@@ -151,7 +151,8 @@ import { buildStatSeries, selectGraphTimelineEntries } from "./graphTimeline";
 import { cancelActiveGenerations, generateJson } from "./generator";
 import { registerSlashCommands } from "./slashCommands";
 import { initCharacterPanel } from "./characterPanel";
-import { initPersonaPanel } from "./personaPanel";
+import { initPersonaPanel, requestPersonaPanelRender } from "./personaPanel";
+import { configurePersonaSync, installPersonaSyncTriggers, resolveActivePersonaAvatarId } from "./personaSync";
 import { initDynamicCharactersPanel } from "./dynamicCharactersPanel";
 import { extractLorebookEntriesFromPayload, readLorebookContext } from "./lorebook";
 import { normalizeDateTimeWithMode } from "./dateTime";
@@ -2845,28 +2846,11 @@ function getSafeContext(): STContext | null {
   return getContext();
 }
 
+// Shared with the persona panel's save path (see personaSync.ts). Reads
+// SillyTavern's live `user_avatar` binding first; getContext() does not expose
+// it, so the old version silently depended on the persona list DOM.
 function resolveCurrentPersonaAvatarId(context: STContext | null): string | null {
-  const contextRecord = (context as unknown as Record<string, unknown> | null);
-  const fromContext = contextRecord && typeof contextRecord.user_avatar === "string"
-    ? String(contextRecord.user_avatar).trim()
-    : "";
-  if (fromContext) return fromContext;
-
-  const anyGlobal = globalThis as Record<string, unknown>;
-  const fromGlobal = typeof anyGlobal.user_avatar === "string"
-    ? String(anyGlobal.user_avatar).trim()
-    : "";
-  if (fromGlobal) return fromGlobal;
-
-  const selectedContainer = document.querySelector("#user_avatar_block .avatar-container.selected") as HTMLElement | null;
-  const selectedContainerAvatar = String(selectedContainer?.getAttribute("data-avatar-id") ?? "").trim();
-  if (selectedContainerAvatar) return selectedContainerAvatar;
-
-  const selectedAvatar = document.querySelector("#user_avatar_block .avatar.selected") as HTMLElement | null;
-  const selectedAvatarId = String(selectedAvatar?.getAttribute("data-avatar-id") ?? "").trim();
-  if (selectedAvatarId) return selectedAvatarId;
-
-  return null;
+  return resolveActivePersonaAvatarId(context);
 }
 
 function sanitizeInvalidChatEntries(context: STContext): number {
@@ -5229,6 +5213,16 @@ function registerEvents(context: STContext): void {
   }
 }
 
+// The settings modal never edits per-character/per-persona defaults, but the
+// object it saves is built from the snapshot taken when the modal opened. Keep
+// the live map so character/persona panel edits (or persona data pulled from
+// another device) made while the modal was open are not silently reverted.
+function withLiveCharacterDefaults(next: BetterSimTrackerSettings): BetterSimTrackerSettings {
+  const liveCharacterDefaults = settings?.characterDefaults;
+  if (!liveCharacterDefaults) return next;
+  return { ...next, characterDefaults: liveCharacterDefaults };
+}
+
 async function openSettingsAsync(): Promise<void> {
   if (!settings) return;
   const context = getSafeContext();
@@ -5250,6 +5244,7 @@ async function openSettingsAsync(): Promise<void> {
     onSave: next => {
       const activeContext = getSafeContext();
       if (!activeContext) return;
+      next = withLiveCharacterDefaults(next);
       applyRuntimeSettingsUpdate(activeContext, next, "settings_modal");
     },
     onRetrack: () => {
@@ -5497,6 +5492,39 @@ async function init(): Promise<void> {
       syncSettingsPanel: false,
     }),
   });
+  configurePersonaSync({
+    getContext: () => getSafeContext(),
+    getSettings: () => settings,
+    applySettingsSilently: next => {
+      settings = next;
+      const liveContext = getSafeContext();
+      if (liveContext) mirrorSettingsWithoutServerSave(liveContext, next);
+    },
+    onRemoteApplied: () => {
+      refreshFromStoredData({
+        allowBootstrapScheduling: false,
+        syncDynamicCharactersPanel: false,
+        syncSettingsPanel: false,
+      });
+      requestPersonaPanelRender();
+    },
+    onPersonaChanged: () => {
+      // The user card's framing/mood images are per persona; redraw it for the new one.
+      scheduleRefresh();
+      requestPersonaPanelRender();
+    },
+    sanitizeEntry: (entry, currentSettings) => sanitizeCharacterDefaultsEntry(entry, currentSettings.customStats) as Record<string, unknown>,
+    log: (event, details) => pushTrace(`persona_sync.${event}`, details),
+    notify: (message, type) => {
+      const toastr = (globalThis as Record<string, unknown>).toastr as Record<string, (msg: string, title?: string) => void> | undefined;
+      if (toastr && typeof toastr[type] === "function") {
+        toastr[type](message, "BetterSimTracker");
+      } else {
+        console.warn("[BetterSimTracker]", message);
+      }
+    },
+  });
+  installPersonaSyncTriggers(context);
   dynamicCharactersPanelController = initDynamicCharactersPanel({
     getContext: () => getSafeContext(),
     getSettings: () => settings,

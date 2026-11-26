@@ -43,6 +43,9 @@ import {
   normalizeDateTimeMode,
 } from "./customStatRuntime";
 
+// Matches LAST_THOUGHT_DEFAULT_MAX_CHARS in characterPanel.ts / personaPanel.ts.
+const CHARACTER_DEFAULT_LAST_THOUGHT_MAX_CHARS = 1200;
+
 const DEFAULT_MOOD_EXPRESSION_MAP: Record<MoodLabel, string> = {
   "Happy": "joy",
   "Sad": "sadness",
@@ -488,6 +491,34 @@ export function saveSettings(
   context.saveSettingsDebounced?.();
   saveToLocalStorage(clean);
   void persistViaSillyTavernModule(clean);
+}
+
+/**
+ * Mirror settings into SillyTavern's live extension_settings object (and the
+ * local fallback copy) WITHOUT asking SillyTavern to save. Used when data that
+ * another device wrote is pulled in: SillyTavern's save POSTs the whole
+ * settings blob from this tab, so triggering one from a possibly-stale tab just
+ * to cache synced data would risk overwriting other newer settings. The next
+ * ordinary SillyTavern save carries the mirrored copy to settings.json.
+ */
+export function mirrorSettingsWithoutServerSave(
+  context: STContext,
+  settings: BetterSimTrackerSettings,
+): void {
+  const clean = sanitizeSettings(settings);
+  if (!context.extensionSettings) {
+    context.extensionSettings = {};
+  }
+  context.extensionSettings[EXTENSION_KEY] = clean;
+  saveToLocalStorage(clean);
+}
+
+/** Sanitize a single character/persona defaults entry exactly like settings storage does. */
+export function sanitizeCharacterDefaultsEntry(
+  raw: unknown,
+  customStats: BetterSimTrackerSettings["customStats"],
+): CharacterDefaults {
+  return sanitizeCharacterDefaults({ entry: raw }, customStats).entry ?? {};
 }
 
 export function logDebug(
@@ -1179,6 +1210,13 @@ function sanitizeCharacterDefaults(
     if (obj.desire !== undefined) entry.desire = clampInt(obj.desire, defaultSettings.defaultDesire, 0, 100);
     if (obj.connection !== undefined) entry.connection = clampInt(obj.connection, defaultSettings.defaultConnection, 0, 100);
     if (obj.mood !== undefined) entry.mood = asText(obj.mood, defaultSettings.defaultMood).slice(0, 80);
+    // The character and persona panels both write a "Last Thought Default" and
+    // index.ts reads it, but it used to be dropped here, so it never survived a
+    // save/reload or reached another device.
+    if (typeof obj.lastThought === "string") {
+      const lastThought = obj.lastThought.trim().slice(0, CHARACTER_DEFAULT_LAST_THOUGHT_MAX_CHARS);
+      if (lastThought) entry.lastThought = lastThought;
+    }
     if (obj.cardColor !== undefined) {
       const cardColor = sanitizeHexColor(obj.cardColor);
       if (cardColor) entry.cardColor = cardColor;

@@ -30,6 +30,12 @@ import {
   normalizeNonNumericArrayItems,
 } from "./customStatRuntime";
 import { isCustomStatTrackableForOwnerToggle } from "./ownerStatToggles";
+import {
+  hydrateActivePersona,
+  personaDefaultsIdentity,
+  recordPersonaDefaultsEdit,
+  resolveActivePersonaAvatarId,
+} from "./personaSync";
 
 const PANEL_ID = "bst-persona-panel";
 const DRAWER_SELECTOR = "#persona-management-button";
@@ -86,6 +92,16 @@ type SelectedPersona = {
 };
 
 let initDone = false;
+let requestRenderHook: (() => void) | null = null;
+// Avatar id the open persona panel last pulled from the server, so opening the
+// drawer (or switching persona while it is open) shows other devices' edits
+// before anything can be edited on top of stale values.
+let panelHydratedForAvatarId: string | null = null;
+
+/** Re-render the persona panel (if it is open) after settings changed from outside the panel. */
+export function requestPersonaPanelRender(): void {
+  requestRenderHook?.();
+}
 
 function notify(message: string, type: "info" | "success" | "warning" | "error" = "info"): void {
   const anyGlobal = globalThis as Record<string, unknown>;
@@ -353,39 +369,14 @@ function getPersonaRoot(): HTMLElement | null {
   return (document.querySelector(DRAWER_RIGHT_COLUMN_SELECTOR) as HTMLElement | null) ?? content;
 }
 
-// Resolve the active persona's avatar id the SAME way the read path does
-// (resolveCurrentPersonaAvatarId in index.ts): context.user_avatar first, then
-// the global user_avatar, and only then the DOM. context.user_avatar is always
-// set for the active persona and is device-independent, whereas the persona list
-// in #user_avatar_block is paginated (page size / current page live in
-// device-local accountStorage), so the selected .avatar-container — and its
-// data-avatar-id — is frequently absent on other devices/pages (commonly on
-// mobile). Reading the DOM alone made the save key silently fall back to
-// persona_name:<slug> while the read key stayed persona:<user_avatar>, so
-// framing / mood-image overrides saved to an orphaned key and never applied or
-// synced across devices.
+// The save path and the tracker-card read path (index.ts) MUST resolve the
+// active persona identically, so both use the shared resolver in personaSync.ts.
+// It reads SillyTavern's live `user_avatar` binding first. getContext() does not
+// expose user_avatar, so the previous "context first" resolver silently fell
+// back to the persona list DOM, which only contains the active persona when it
+// is on the currently rendered page of that paginated/filterable list.
 function resolvePersonaAvatarId(context: STContext | null): string {
-  const contextRecord = context as unknown as Record<string, unknown> | null;
-  const fromContext = contextRecord && typeof contextRecord.user_avatar === "string"
-    ? String(contextRecord.user_avatar).trim()
-    : "";
-  if (fromContext) return fromContext;
-
-  const anyGlobal = globalThis as Record<string, unknown>;
-  const fromGlobal = typeof anyGlobal.user_avatar === "string"
-    ? String(anyGlobal.user_avatar).trim()
-    : "";
-  if (fromGlobal) return fromGlobal;
-
-  const selectedContainer = document.querySelector(`${PERSONA_LIST_SELECTOR} .avatar-container.selected`) as HTMLElement | null;
-  const selectedContainerAvatar = String(selectedContainer?.getAttribute("data-avatar-id") ?? "").trim();
-  if (selectedContainerAvatar) return selectedContainerAvatar;
-
-  const selectedAvatar = document.querySelector(`${PERSONA_LIST_SELECTOR} .avatar.selected`) as HTMLElement | null;
-  const selectedAvatarId = String(selectedAvatar?.getAttribute("data-avatar-id") ?? "").trim();
-  if (selectedAvatarId) return selectedAvatarId;
-
-  return "";
+  return resolveActivePersonaAvatarId(context) ?? "";
 }
 
 function getSelectedPersona(context: STContext): SelectedPersona | null {
@@ -408,8 +399,7 @@ function getPersonaIdentity(persona: SelectedPersona): CharacterDefaultsIdentity
   // - Without an avatar id anywhere: fall back to a name-key "persona_name:<slug>"
   //   with a null avatar, exactly like the read side, using the matching slug.
   if (persona.avatarId) {
-    const scoped = `persona:${persona.avatarId}`;
-    return { name: scoped, avatar: scoped };
+    return personaDefaultsIdentity(persona.avatarId);
   }
   return {
     name: `persona_name:${slugifyPersonaDefaultsKey(persona.personaName || "user")}`,
@@ -469,8 +459,25 @@ export function initPersonaPanel(input: InitInput): void {
     const waitMs = Math.max(0, RENDER_THROTTLE_MS - elapsed);
     renderTimer = window.setTimeout(runRender, waitMs);
   };
+  requestRenderHook = scheduleRender;
 
-  const observer = new MutationObserver(() => scheduleRender());
+  // Ignore DOM changes made by BST's own panels (this one, the character panel
+  // that BST keeps rendered inside ST's hidden #character_popup, and the framing
+  // editor). renderPanel rewrites innerHTML, which this body-wide observer used
+  // to see as an outside change, so an open persona drawer re-rendered every
+  // ~120 ms forever (also fed by the character panel's own re-renders). The
+  // "skip while focused" guard in renderPanel does not help in Safari/iOS
+  // (tapping a checkbox or button never focuses it), so controls were rebuilt
+  // under the user's finger and the ST-framing checkbox snapped back.
+  const isOwnUiMutation = (mutation: MutationRecord): boolean => {
+    const target = mutation.target;
+    const element = target instanceof Element ? target : target.parentElement;
+    return Boolean(element?.closest(`#${PANEL_ID}, #bst-character-panel, .bst-st-frame-editor, .bst-st-frame-editor-backdrop`));
+  };
+  const observer = new MutationObserver(mutations => {
+    if (mutations.every(isOwnUiMutation)) return;
+    scheduleRender();
+  });
   observer.observe(document.body, {
     childList: true,
     subtree: true,
@@ -511,6 +518,7 @@ function renderPanel(input: InitInput, force = false): void {
   const stalePanels = Array.from(document.querySelectorAll(`#${PANEL_ID}`)) as HTMLElement[];
   if (!context || !settings || !root) {
     stalePanels.forEach(panel => panel.remove());
+    if (!root) panelHydratedForAvatarId = null;
     return;
   }
 
@@ -551,6 +559,13 @@ function renderPanel(input: InitInput, force = false): void {
     return;
   }
 
+  if (persona.avatarId && panelHydratedForAvatarId !== persona.avatarId) {
+    panelHydratedForAvatarId = persona.avatarId;
+    // Pull edits made on other devices before this panel can be edited. When
+    // something changed, the sync layer applies it and asks for a re-render.
+    void hydrateActivePersona("persona_panel", { force: true });
+  }
+
   const identity = getPersonaIdentity(persona);
   const spriteFolder = getPersonaSpriteFolder(persona.avatarId, persona.personaName);
   const defaults = getDefaults(settings, identity);
@@ -565,9 +580,14 @@ function renderPanel(input: InitInput, force = false): void {
     positionX: settings.stExpressionImagePositionX,
     positionY: settings.stExpressionImagePositionY,
   };
-  const stExpressionImageOptionsOverride = sanitizeStExpressionImageOptions(defaults.stExpressionImageOptions, globalStImageDefaults);
-  const hasStExpressionImageOverride = Boolean(stExpressionImageOptionsOverride);
-  const stExpressionImageOptions = stExpressionImageOptionsOverride ?? globalStImageDefaults;
+  // The override is "on" whenever a framing object is stored. Enabling it stores
+  // the global values, and deriving the checkbox from "differs from global"
+  // made it render unchecked right after it was ticked (hiding the editor button).
+  const storedStImageOptions = defaults.stExpressionImageOptions;
+  const hasStExpressionImageOverride = Boolean(storedStImageOptions) && typeof storedStImageOptions === "object";
+  const stExpressionImageOptions = hasStExpressionImageOverride
+    ? sanitizeStExpressionFrame(storedStImageOptions as Partial<StExpressionImageOptions>, globalStImageDefaults)
+    : globalStImageDefaults;
   const moodExpressionMap = (defaults.moodExpressionMap as MoodExpressionMap | undefined) ?? {};
   const globalMoodExpressionMap = (settings.moodExpressionMap as MoodExpressionMap | undefined) ?? DEFAULT_MOOD_EXPRESSION_MAP;
   const customStatDefinitions = Array.isArray(settings.customStats)
@@ -695,9 +715,18 @@ function renderPanel(input: InitInput, force = false): void {
     .join("");
 
   const persistSettings = (next: BetterSimTrackerSettings): void => {
+    const previous = input.getSettings() ?? settings;
+    const before = getDefaults(previous, identity);
     input.setSettings(next);
     input.saveSettings(context, next);
     input.onSettingsUpdated();
+    // settings.json alone cannot carry this to other devices: SillyTavern saves
+    // its whole settings blob from whichever tab saves last. Record the exact
+    // fields that changed so personaSync can merge them into the per-persona
+    // server copy that every device reads.
+    if (persona.avatarId) {
+      recordPersonaDefaultsEdit(persona.avatarId, before, getDefaults(next, identity));
+    }
   };
 
     panel.innerHTML = `
@@ -849,15 +878,12 @@ function renderPanel(input: InitInput, force = false): void {
         if (!panel?.isConnected) return;
         moodSourceStOption.disabled = !hasExpressions;
         moodSourceStOption.textContent = hasExpressions ? "ST expressions" : "ST expressions (no sprites)";
-        if (!hasExpressions && moodSourceSelect.value === "st_expressions") {
-          moodSourceSelect.value = "";
-          const next = withUpdatedDefaults(input.getSettings() ?? settings, identity, current => {
-            const copy = { ...current };
-            delete copy.moodSource;
-            return copy;
-          });
-          persistSettings(next);
-        }
+        // Intentionally NOT clearing a saved "st_expressions" override here.
+        // This check returns "no sprites" for any non-OK response too (offline,
+        // expired session, server hiccup), and the old auto-clear then saved
+        // that deletion to the server, wiping the persona's mood source and
+        // ST-expression framing on every device. Without sprites the user card
+        // simply falls back to the mood badge, so keeping the value is safe.
       })
       .catch(() => {
         if (!panel?.isConnected) return;
@@ -869,8 +895,7 @@ function renderPanel(input: InitInput, force = false): void {
   moodSourceSelect?.addEventListener("change", async () => {
     const value = String(moodSourceSelect.value ?? "");
     const selectedSource = normalizeMoodSource(value);
-    const liveSettings = input.getSettings() ?? settings;
-    const liveDefaults = getDefaults(liveSettings, identity);
+    const liveDefaults = getDefaults(input.getSettings() ?? settings, identity);
     const currentMoodSource = normalizeMoodSource(String(liveDefaults.moodSource ?? "")) ?? "";
     if (selectedSource === "st_expressions") {
       const hasExpressions = await hasExpressionSpritesForPersonaName(persona.personaName);
@@ -880,6 +905,9 @@ function renderPanel(input: InitInput, force = false): void {
         return;
       }
     }
+    // Re-read after the await: settings may have been updated meanwhile (another
+    // edit, or a change pulled from another device) and must not be reverted.
+    const liveSettings = input.getSettings() ?? settings;
     const next = withUpdatedDefaults(liveSettings, identity, current => {
       const copy = { ...current };
       if (!selectedSource) {
@@ -1335,10 +1363,10 @@ function renderPanel(input: InitInput, force = false): void {
         return;
       }
       try {
-        const liveSettings = input.getSettings() ?? settings;
         notify(`Uploading ${mood} image...`, "info");
-        const url = await uploadMoodImage(context, liveSettings, spriteFolder, mood, file);
-        const next = withUpdatedDefaults(liveSettings, identity, current => {
+        const url = await uploadMoodImage(context, input.getSettings() ?? settings, spriteFolder, mood, file);
+        // Re-read after the upload so changes made meanwhile are not reverted.
+        const next = withUpdatedDefaults(input.getSettings() ?? settings, identity, current => {
           const copy = { ...current };
           const existing = (copy.moodImages as MoodImageSet | undefined) ?? {};
           copy.moodImages = { ...existing, [mood]: url };
